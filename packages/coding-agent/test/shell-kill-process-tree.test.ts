@@ -20,10 +20,13 @@ describe("killProcessTree", () => {
 	beforeEach(() => {
 		Object.defineProperty(process, "platform", { configurable: true, value: "darwin" });
 		vi.spyOn(process, "kill").mockReturnValue(true);
+		spawnSyncMock.mockReset().mockReturnValue({ status: 0, stdout: "" });
 	});
 
 	afterEach(() => {
 		vi.restoreAllMocks();
+		spawnMock.mockReset();
+		spawnSyncMock.mockReset();
 		if (platformDescriptor) Object.defineProperty(process, "platform", platformDescriptor);
 	});
 
@@ -77,6 +80,101 @@ describe("killProcessTree", () => {
 		]);
 	});
 
+	it("kills detached descendants without signalling unrelated members of their group", () => {
+		spawnSyncMock.mockReturnValue({
+			status: 0,
+			stdout: "1234 1 1234\n2000 1234 1234\n3000 2000 3000\n3001 3000 3000\n4000 1 3000\n",
+		});
+
+		killProcessTree(1234);
+
+		expect(vi.mocked(process.kill).mock.calls).toEqual([
+			[-1234, "SIGSTOP"],
+			[3000, "SIGSTOP"],
+			[3001, "SIGSTOP"],
+			[3001, "SIGKILL"],
+			[3000, "SIGKILL"],
+			[-1234, "SIGKILL"],
+		]);
+	});
+
+	it("still kills the original group if process enumeration fails", () => {
+		spawnSyncMock.mockImplementation(() => {
+			throw new Error("ps is unavailable");
+		});
+
+		expect(() => killProcessTree(1234)).not.toThrow();
+		expect(vi.mocked(process.kill).mock.calls).toEqual([
+			[-1234, "SIGSTOP"],
+			[-1234, "SIGKILL"],
+		]);
+	});
+
+	it("ignores malformed process rows and never signals PID zero", () => {
+		spawnSyncMock.mockReturnValue({
+			status: 0,
+			stdout: "1234 1 1234\n0 1234 0\n-3000 1234 3000\n3000 1234 0\ngarbage\n",
+		});
+
+		killProcessTree(1234);
+
+		expect(vi.mocked(process.kill).mock.calls).toEqual([
+			[-1234, "SIGSTOP"],
+			[-1234, "SIGKILL"],
+		]);
+	});
+
+	it("ignores partial output from an unsuccessful process snapshot", () => {
+		spawnSyncMock.mockReturnValue({ status: null, stdout: "3000 1234 3000\n" });
+
+		killProcessTree(1234);
+
+		expect(vi.mocked(process.kill).mock.calls).toEqual([
+			[-1234, "SIGSTOP"],
+			[-1234, "SIGKILL"],
+		]);
+	});
+
+	it("does not visit duplicate descendant PIDs twice", () => {
+		spawnSyncMock.mockReturnValue({ status: 0, stdout: "3000 1234 3000\n3000 1234 3000\n" });
+
+		killProcessTree(1234);
+
+		expect(vi.mocked(process.kill).mock.calls).toEqual([
+			[-1234, "SIGSTOP"],
+			[3000, "SIGSTOP"],
+			[3000, "SIGKILL"],
+			[-1234, "SIGKILL"],
+		]);
+	});
+
+	it("kills detached descendants on Linux too", () => {
+		Object.defineProperty(process, "platform", { configurable: true, value: "linux" });
+		spawnSyncMock.mockReturnValue({ status: 0, stdout: "1234 1 1234\n3000 1234 3000\n" });
+
+		killProcessTree(1234);
+
+		expect(vi.mocked(process.kill).mock.calls).toEqual([
+			[3000, "SIGSTOP"],
+			[3000, "SIGKILL"],
+			[-1234, "SIGKILL"],
+		]);
+	});
+
+	it("leaves Windows taskkill tree cleanup unchanged", () => {
+		Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+		spawnMock.mockReturnValue({ once: vi.fn() });
+
+		killProcessTree(1234);
+
+		expect(spawnSyncMock).not.toHaveBeenCalled();
+		expect(spawnMock).toHaveBeenCalledWith(
+			expect.stringMatching(/taskkill.exe$/),
+			["/F", "/T", "/PID", "1234"],
+			expect.objectContaining({ detached: true, windowsHide: true }),
+		);
+	});
+
 	it("keeps Linux group termination unchanged", () => {
 		Object.defineProperty(process, "platform", { configurable: true, value: "linux" });
 
@@ -122,7 +220,11 @@ describe("killTrackedDetachedChildren", () => {
 
 		killTrackedDetachedChildren();
 
-		expect(spawnSyncMock).not.toHaveBeenCalled();
+		expect(spawnSyncMock).toHaveBeenCalledWith(
+			"/bin/ps",
+			["-axo", "pid=,ppid=,pgid="],
+			expect.objectContaining({ timeout: 1000 }),
+		);
 		expect(vi.mocked(process.kill).mock.calls).toEqual([[-1234, "SIGKILL"]]);
 	});
 });

@@ -314,22 +314,56 @@ export function killProcessTree(pid: number): void {
 			// this is best-effort, not an atomic freeze. SIGKILL also kills stopped processes.
 			// Linux holds tasklist_lock across group signalling; child exit notification needs
 			// its write lock, so the shell is signalled before observing the killed child's exit.
-			try {
-				process.kill(-pid, "SIGSTOP");
-			} catch {
-				// A failed stop must not prevent the kill attempt or its single-process fallback.
+			signalProcess(-pid, "SIGSTOP");
+		}
+		// PTYs and detached spawns can move descendants into other groups. Find them while their
+		// parents still exist; killing the original group first would lose those parent relationships.
+		const descendants = getOutOfGroupDescendants(pid);
+		for (const descendant of descendants) signalProcess(descendant, "SIGSTOP");
+		for (const descendant of descendants.reverse()) signalProcess(descendant, "SIGKILL");
+		if (!signalProcess(-pid, "SIGKILL")) signalProcess(pid, "SIGKILL");
+	}
+}
+
+function signalProcess(pid: number, signal: NodeJS.Signals): boolean {
+	try {
+		return process.kill(pid, signal);
+	} catch {
+		return false;
+	}
+}
+
+function getOutOfGroupDescendants(pid: number): number[] {
+	try {
+		const result = spawnSync("/bin/ps", ["-axo", "pid=,ppid=,pgid="], { encoding: "utf8", timeout: 1000 });
+		if (result.status !== 0) return [];
+		const children = new Map<number, { pid: number; pgid: number }[]>();
+		for (const line of result.stdout.split("\n")) {
+			// ps output is the trust boundary: never turn a malformed PID into a group signal.
+			const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s*$/.exec(line);
+			if (!match) continue;
+			const childPid = Number(match[1]);
+			const parentPid = Number(match[2]);
+			const pgid = Number(match[3]);
+			if (!Number.isSafeInteger(childPid) || childPid <= 0 || !Number.isSafeInteger(pgid) || pgid <= 0) continue;
+			const siblings = children.get(parentPid) ?? [];
+			siblings.push({ pid: childPid, pgid });
+			children.set(parentPid, siblings);
+		}
+		const pending = [pid];
+		const visited = new Set(pending);
+		const descendants: number[] = [];
+		for (let index = 0; index < pending.length; index++) {
+			for (const child of children.get(pending[index]) ?? []) {
+				if (visited.has(child.pid)) continue;
+				visited.add(child.pid);
+				pending.push(child.pid);
+				if (child.pgid !== pid) descendants.push(child.pid);
 			}
 		}
-		// Use SIGKILL on Unix/Linux/Mac
-		try {
-			process.kill(-pid, "SIGKILL");
-		} catch {
-			// Fallback to killing just the child if process group kill fails
-			try {
-				process.kill(pid, "SIGKILL");
-			} catch {
-				// Process already dead
-			}
-		}
+		return descendants;
+	} catch {
+		// Enumeration is best-effort; a missing ps must not prevent the existing group cleanup.
+		return [];
 	}
 }
